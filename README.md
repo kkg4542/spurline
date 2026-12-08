@@ -17,7 +17,7 @@ macOS용 드롭 타깃 앱이에요. 파일을 타일에 끌어다 놓으면 복
   - Uploads: Amazon S3, SFTP, Imgur, ImgBB, Short.io and other URL shorteners
   - Other: AirDrop, Shortcuts, AppleScript, script bundles
 - **Language / 언어**: Korean or English, following your macOS language. To override it, set `SPURLINE_LANG=ko` or `SPURLINE_LANG=en`.
-- **Opening the yard / 열기**: from the menu-bar item or the global F3 shortcut.
+- **Opening the yard / 열기**: from the menu-bar item or the global shortcut ⌃⌥D (change it in Settings → Shortcut). 메뉴 막대 항목이나 ⌃⌥D로 열어요. 설정 → 단축키에서 바꿀 수 있어요.
 - **Keys / 키**: API keys and passwords are stored in the macOS Keychain.
 
 ![Spurline in English, dark](docs/screenshot-en-dark.png)

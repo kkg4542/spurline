@@ -317,6 +317,37 @@ struct Store {
     selected: usize,
     dark: bool,
     play_sounds: bool,
+    /// Global shortcut that shows the yard, in global_hotkey's string form ("control+alt+KeyD"); empty: none.
+    #[serde(default = "default_hotkey")]
+    hotkey: String,
+}
+
+/// ⌃⌥D: Dropzone 5 owns F3, so the two apps would open together.
+const DEFAULT_HOTKEY: &str = "control+alt+KeyD";
+
+fn default_hotkey() -> String {
+    DEFAULT_HOTKEY.into()
+}
+
+/// A shortcut in Mac symbols, e.g. "⌃⌥D".
+fn hotkey_symbols(s: &str) -> String {
+    use global_hotkey::hotkey::{HotKey, Modifiers};
+    let Ok(h) = s.parse::<HotKey>() else { return tr("None", "없음").into() };
+    let mut out: String = [(Modifiers::CONTROL, '⌃'), (Modifiers::ALT, '⌥'), (Modifiers::SHIFT, '⇧'), (Modifiers::SUPER, '⌘')].iter().filter(|(m, _)| h.mods.contains(*m)).map(|(_, c)| c).collect();
+    let k = h.key.to_string();
+    out.push_str(k.strip_prefix("Key").or_else(|| k.strip_prefix("Digit")).unwrap_or(&k));
+    out
+}
+
+/// The shortcut for a key press while recording: needs ⌘, ⌃ or ⌥, except F-keys, which may stand alone.
+fn hotkey_from_keys(key: egui::Key, m: egui::Modifiers) -> Option<String> {
+    let n = key.name();
+    let fkey = n.len() > 1 && n.starts_with('F') && n[1..].parse::<u8>().is_ok();
+    if !(m.ctrl || m.alt || m.mac_cmd || fkey) {
+        return None;
+    }
+    let mods: String = [(m.shift, "shift+"), (m.ctrl, "control+"), (m.alt, "alt+"), (m.mac_cmd, "super+")].iter().filter(|(on, _)| *on).map(|(_, t)| *t).collect();
+    format!("{mods}{n}").parse::<global_hotkey::hotkey::HotKey>().ok().map(|h| h.into_string())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -392,6 +423,10 @@ struct App {
     dropbar_open: bool,
     dropbar_text: String,
     settings_open: bool,
+    /// Settings is waiting for a key press to become the shortcut.
+    recording: bool,
+    /// The global shortcut manager and the shortcut registered with it (none in screenshot mode).
+    hk: Option<(global_hotkey::GlobalHotKeyManager, Option<global_hotkey::hotkey::HotKey>)>,
     notice: Option<String>,
     shot: Option<PathBuf>,
     frame: u32,
@@ -454,7 +489,7 @@ fn default_grid(name: &str) -> Grid {
 }
 
 fn default_store() -> Store {
-    Store { grids: vec![default_grid(tr("Main Yard", "메인 야드"))], selected: 0, dark: false, play_sounds: true }
+    Store { grids: vec![default_grid(tr("Main Yard", "메인 야드"))], selected: 0, dark: false, play_sounds: true, hotkey: default_hotkey() }
 }
 
 fn file_name(p: &Path) -> String {
@@ -1758,6 +1793,8 @@ impl App {
             dropbar_open: false,
             dropbar_text: String::new(),
             settings_open: false,
+            recording: false,
+            hk: None,
             notice: None,
             shot,
             frame: 0,
@@ -3827,6 +3864,27 @@ impl eframe::App for App {
         if self.settings_open {
             let mut open = true;
             let mut changed = false;
+            let mut new_hotkey = None;
+            if self.recording {
+                let press = ctx.input(|i| i.events.iter().find_map(|e| match e {
+                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => Some((physical_key.unwrap_or(*key), *modifiers)),
+                    _ => None,
+                }));
+                match press {
+                    Some((egui::Key::Escape, _)) => self.recording = false,
+                    Some((egui::Key::Backspace | egui::Key::Delete, _)) => {
+                        self.recording = false;
+                        new_hotkey = Some(String::new());
+                    }
+                    Some((k, m)) => {
+                        if let Some(s) = hotkey_from_keys(k, m) {
+                            self.recording = false;
+                            new_hotkey = Some(s);
+                        }
+                    }
+                    None => {}
+                }
+            }
             egui::Window::new(tr("Settings", "설정")).open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
                 let g = &mut self.store.grids[gi];
                 ui.horizontal(|ui| {
@@ -3850,6 +3908,21 @@ impl eframe::App for App {
                 }
                 changed |= ui.checkbox(&mut self.store.dark, tr("Always use dark mode", "항상 다크 모드 사용")).changed();
                 changed |= ui.checkbox(&mut self.store.play_sounds, tr("Play sounds", "사운드 재생")).changed();
+                ui.horizontal(|ui| {
+                    ui.label(tr("Shortcut:", "단축키:"));
+                    if self.recording {
+                        ui.weak(tr("Press keys…", "키를 누르세요…"));
+                    } else {
+                        ui.label(hotkey_symbols(&self.store.hotkey));
+                    }
+                    if ui.button(tr("Record", "녹화")).clicked() {
+                        self.recording = true;
+                    }
+                    if ui.button(tr("Reset", "기본값")).clicked() {
+                        self.recording = false;
+                        new_hotkey = Some(default_hotkey());
+                    }
+                });
                 ui.separator();
                 if ui.add_enabled(self.store.grids.len() > 1, egui::Button::new(tr("Delete this yard", "이 야드 삭제"))).clicked() {
                     self.store.grids.remove(gi);
@@ -3857,15 +3930,43 @@ impl eframe::App for App {
                     changed = true;
                 }
             });
+            if let Some(s) = new_hotkey {
+                if self.register_hotkey(&s) {
+                    self.store.hotkey = s;
+                    changed = true;
+                }
+            }
             if changed {
                 self.write_store();
             }
+            self.recording &= open;
             self.settings_open = open;
         }
     }
 }
 
 impl App {
+    /// Registers `s` (empty: none) in place of the current global shortcut. If the system refuses it,
+    /// the old one stays and the status band says why.
+    fn register_hotkey(&mut self, s: &str) -> bool {
+        let new = s.parse::<global_hotkey::hotkey::HotKey>().ok();
+        let Some((m, cur)) = &mut self.hk else { return true };
+        if *cur == new {
+            return true;
+        }
+        if let Some(n) = new {
+            if m.register(n).is_err() {
+                self.notice = Some(tr("This shortcut is in use by another app", "다른 앱이 쓰고 있는 단축키예요").into());
+                return false;
+            }
+        }
+        if let Some(c) = cur.take() {
+            let _ = m.unregister(c);
+        }
+        *cur = new;
+        true
+    }
+
     /// The Add menu opens on a click; ignore that same click when deciding to close it.
     fn frame_since_menu(&self, ctx: &egui::Context) -> bool {
         !ctx.input(|i| i.pointer.primary_clicked() && self.rects.iter().any(|(r, t)| matches!(t, Target::Add(_)) && i.pointer.interact_pos().is_some_and(|p| r.contains(p))))
@@ -3899,17 +4000,22 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            if shot.is_none() {
-                menu_bar_and_hotkey(&cc.egui_ctx);
+            let hk = if shot.is_none() { menu_bar_and_hotkey(&cc.egui_ctx) } else { None };
+            let mut app = App::new(shot);
+            if hk.is_some() {
+                app.hk = hk.map(|m| (m, None));
+                let s = app.store.hotkey.clone();
+                app.register_hotkey(&s);
             }
-            Ok(Box::new(App::new(shot)))
+            Ok(Box::new(app))
         }),
     )
 }
 
-/// Menu bar icon (click shows/hides the yard, menu: Open Spurline / Quit) and the global shortcut.
-fn menu_bar_and_hotkey(ctx: &egui::Context) {
-    use global_hotkey::{hotkey::{Code, HotKey}, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+/// Menu bar icon (click shows/hides the yard, menu: Open Spurline / Quit) and the global shortcut
+/// manager; the caller registers the saved shortcut with it.
+fn menu_bar_and_hotkey(ctx: &egui::Context) -> Option<global_hotkey::GlobalHotKeyManager> {
+    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use tray_icon::{menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem}, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
     let open = MenuItem::new(tr("Open Spurline", "Spurline 열기"), true, None);
     let quit = MenuItem::new(tr("Quit Spurline", "Spurline 종료"), true, None);
@@ -3940,18 +4046,15 @@ fn menu_bar_and_hotkey(ctx: &egui::Context) {
             c.request_repaint();
         }
     }));
-    // ToggleGridShortcut default: F3 with no modifiers (DefaultUserDefaults.plist, keyCode 99).
-    if let Ok(m) = GlobalHotKeyManager::new() {
-        if m.register(HotKey::new(None, Code::F3)).is_ok() {
-            Box::leak(Box::new(m));
-            let c = ctx.clone();
-            GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-                if e.state == HotKeyState::Pressed {
-                    toggle_grid(&c, false);
-                }
-            }));
+    // Only one shortcut is ever registered, so any press toggles the yard.
+    let m = GlobalHotKeyManager::new().ok()?;
+    let c = ctx.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        if e.state == HotKeyState::Pressed {
+            toggle_grid(&c, false);
         }
-    }
+    }));
+    Some(m)
 }
 
 /// Shows the grid in front, or hides it when it's already in front (unless `show_only`).
@@ -3986,6 +4089,21 @@ fn toggle_grid(ctx: &egui::Context, show_only: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkey_default_and_symbols() {
+        // A settings file from before the shortcut existed gets ⌃⌥D.
+        let old: Store = serde_json::from_str(r#"{"grids":[],"selected":0,"dark":false,"play_sounds":true}"#).unwrap();
+        assert_eq!(old.hotkey, DEFAULT_HOTKEY);
+        assert_eq!(hotkey_symbols(&old.hotkey), "⌃⌥D");
+        let mut s = default_store();
+        s.hotkey = hotkey_from_keys(egui::Key::Num5, egui::Modifiers { mac_cmd: true, shift: true, ..Default::default() }).unwrap();
+        let back: Store = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(hotkey_symbols(&back.hotkey), "⇧⌘5");
+        assert_eq!(hotkey_from_keys(egui::Key::F3, egui::Modifiers::NONE).as_deref(), Some("F3"));
+        assert_eq!(hotkey_from_keys(egui::Key::D, egui::Modifiers::SHIFT), None);
+        assert_eq!(hotkey_symbols(""), "None");
+    }
 
     #[test]
     fn dropbar_clip_rules() {
