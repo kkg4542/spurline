@@ -1,0 +1,10 @@
+/target
+/dist
+.DS_Store
+/shots
+/shot.png
+/.claude
+/.impeccable
+# Behaviour notes taken from another app; kept local only.
+/MECHANICS.md
+/mechanics.json
